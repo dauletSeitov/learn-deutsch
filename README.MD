@@ -1,7 +1,5 @@
 to build docker image:
-    docker build -t gpt-qazaq-eken-image .
-    OR
-    docker build --platform linux/arm64 -t gpt-qazaq-eken-image .
+    _docker build -t gpt-qazaq-eken-image ._
 
 to save image as archive
     docker save -o gpt-telegram-bot.tar gpt-qazaq-eken-image:latest
@@ -18,5 +16,4 @@ to load archive
 to copy file to server
     scp -i ssh-key.key docker-compose.yml user@host:/home/ubuntu/gpt-telegram-bot
 
-to run
-    docker-compose up -d 
+docker-compose up -d 

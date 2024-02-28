@@ -3,8 +3,8 @@ telegram:
     token: "token"
     username: "bot"
     open-ai-token: "token"
-    admin-user-login: "login"
-    admin-user-chat-id: 123
+    admin-user-login: "user"
+    admin-user-chat-id: 000
     users:
-      - login: "login"
-        chat-id: 123
+      - login: "ok"
+        chat-id: 00
