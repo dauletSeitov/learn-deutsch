@@ -1,5 +1,5 @@
 # Use the official OpenJDK 17 base image
-FROM openjdk
+FROM openjdk:17
 
 # Create an app directory in the container
 WORKDIR /app

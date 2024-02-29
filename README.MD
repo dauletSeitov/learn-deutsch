@@ -1,5 +1,5 @@
 to build docker image:
-    _docker build -t gpt-qazaq-eken-image ._
+    docker build -t gpt-qazaq-eken-image .
 
 to save image as archive
     docker save -o gpt-telegram-bot.tar gpt-qazaq-eken-image:latest
