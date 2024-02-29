@@ -176,14 +176,14 @@ public class BotService extends TelegramLongPollingBot {
     private ChatMessage openApiCall(Long userId, Integer messageId, String query) {
 
         try {
-            if (query.startsWith("f.")) {
+            if (query.startsWith("f.") || query.startsWith("F.")) {
                 return openApiInnerCall(userId, messageId, query.substring(2), serviceWithoutTimeout, "gpt-4");
             }
 
             try {
-                return openApiInnerCall(userId, messageId, query.substring(2), serviceWithTimeout, "gpt-4");
+                return openApiInnerCall(userId, messageId, query, serviceWithTimeout, "gpt-4");
             } catch (Exception e) {
-                return openApiInnerCall(userId, messageId, query.substring(2), serviceWithTimeout, "gpt-3.5-turbo");
+                return openApiInnerCall(userId, messageId, query, serviceWithTimeout, "gpt-3.5-turbo");
             }
         } catch (Exception ex) {
             log.error(ex.getMessage(), ex);
