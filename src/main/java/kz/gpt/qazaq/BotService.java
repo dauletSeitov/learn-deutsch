@@ -10,20 +10,25 @@ import com.theokanning.openai.completion.chat.ChatMessageRole;
 import com.theokanning.openai.service.OpenAiService;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.io.IOUtils;
 import org.telegram.telegrambots.bots.TelegramLongPollingBot;
+import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
-import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
-import org.telegram.telegrambots.meta.api.objects.Message;
-import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.api.objects.*;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
 import java.lang.reflect.Type;
+import java.net.URL;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Slf4j
@@ -31,19 +36,18 @@ public class BotService extends TelegramLongPollingBot {
 
     private final String botUsername;
     private final String botToken;
-    private final OpenAiService serviceWithTimeout;
     private final OpenAiService serviceWithoutTimeout;
     private final Gson gson;
     private static final String PATH = "data/users.json";
 
     private Map<Long, List<ChatMessage>> history = new ConcurrentHashMap<>();
+    private Map<Long, String> userDocumentMap = new ConcurrentHashMap<>();
     private Map<String, Long> authorizedUsers = new HashMap<>();
     private final Long adminChatId;
 
-    public BotService(String botUsername, String botToken, OpenAiService serviceWithTimeout, OpenAiService serviceWithoutTimeout, Gson gson, Long adminChatId, String adminLogin, Map<String, Long> users) {
+    public BotService(String botUsername, String botToken, OpenAiService serviceWithoutTimeout, Gson gson, Long adminChatId, String adminLogin, Map<String, Long> users) {
         this.botUsername = botUsername;
         this.botToken = botToken;
-        this.serviceWithTimeout = serviceWithTimeout;
         this.serviceWithoutTimeout = serviceWithoutTimeout;
         this.gson = gson;
         this.adminChatId = adminChatId;
@@ -67,14 +71,53 @@ public class BotService extends TelegramLongPollingBot {
     @SneakyThrows
     @Override
     public void onUpdateReceived(Update update) {
-
-        if (update.hasMessage()) {
-            onMessageReceived(update.getMessage());
-        } else if (update.hasEditedMessage()) {
-            onMessageEdited(update);
-        } else if (update.hasCallbackQuery()) {
-            onCallback(update.getCallbackQuery());
+        try {
+            if (update.hasMessage()) {
+                if (update.getMessage().hasDocument()) {
+                    onDocumentReceived(update.getMessage());
+                } else {
+                    onMessageReceived(update.getMessage());
+                }
+            } else if (update.hasEditedMessage()) {
+                onMessageEdited(update);
+            } else if (update.hasCallbackQuery()) {
+                onCallback(update.getCallbackQuery());
+            }
+        } catch (Exception ex) {
+            SendMessage sendMessage = new SendMessage();
+            sendMessage.setChatId(update.getMessage().getFrom().getId());
+            sendMessage.setText("ERROR: " + ex.getMessage());
+            execute(sendMessage);
+            log.error(ex.getMessage(), ex);
         }
+    }
+
+    private void onDocumentReceived(Message message) {
+        log.info("document query from {} text: {}", message.getFrom().getUserName(), message.getCaption());
+        String caption = message.getCaption();
+        if (caption != null && caption.equals("/add")) {
+            Document doc = message.getDocument();
+            if (doc.getMimeType().equals("text/plain")) {
+                String download = download(doc.getFileId());
+                userDocumentMap.put(message.getFrom().getId(), download);
+            } else {
+                throw new RuntimeException("Incorrect image format. Only PNG is supported.");
+            }
+        }
+    }
+
+
+    @SneakyThrows
+    public String download(String fileId) {
+        GetFile getFileRequest = new GetFile();
+        getFileRequest.setFileId(fileId);
+        File telegramFile = execute(getFileRequest);
+
+        String downloadLink = "https://api.telegram.org/file/bot" + getBotToken() + "/" + telegramFile.getFilePath();
+
+        URL url = new URL(downloadLink);
+        String content = IOUtils.toString(url, Charset.defaultCharset());
+        return content;
     }
 
     private void onCallback(CallbackQuery callbackQuery) throws TelegramApiException {
@@ -113,13 +156,12 @@ public class BotService extends TelegramLongPollingBot {
             sendMessage.setChatId(message.getChatId());
             sendMessage.setText("""
                     Type "/c" to clean.
-                    Type "/r" to register.
-                    To force GPT-4, use the "f.query" format; otherwise, it will first attempt GPT-4, and in case of failure, it will return an answer from GPT-3.
+                    Type "/doc query" to search in document.
+                    Upload text file with caption "/add query" to add document.
                     """);
             execute(sendMessage);
             return;
         }
-
 
         if (text.equalsIgnoreCase("/r")) {
 
@@ -144,6 +186,7 @@ public class BotService extends TelegramLongPollingBot {
 
         if (text.equalsIgnoreCase("/c")) {
             history.remove(message.getFrom().getId());
+            userDocumentMap.remove(message.getFrom().getId());
             SendMessage sendMessage = new SendMessage();
             sendMessage.setChatId(message.getChatId());
             sendMessage.setText("----MY MIND IS CLEAN NOW----");
@@ -152,7 +195,36 @@ public class BotService extends TelegramLongPollingBot {
         }
 
         validate(message);
+
+        if (text.startsWith("/doc")) {
+            String response = searchFromDoc(message);
+            SendMessage sendMessage = new SendMessage();
+            sendMessage.setChatId(message.getChatId());
+            sendMessage.setText(response);
+            execute(sendMessage);
+            return;
+        }
+
         process(message);
+    }
+
+    private String searchFromDoc(Message message) {
+
+        String context = userDocumentMap.get(message.getFrom().getId());
+        if (context == null || context.isBlank()) {
+            throw new RuntimeException("The document is empty upload a document!");
+        }
+
+        ChatCompletionRequest chatCompletionRequest = ChatCompletionRequest
+                .builder()
+                .model("gpt-4")
+                .messages(List.of(
+                        new ChatMessage("system", "Answer to question of user using context: " + context),
+                        new ChatMessage("user", message.getText().replace("/doc ", ""))))
+                .build();
+
+        ChatCompletionResult chatCompletion = serviceWithoutTimeout.createChatCompletion(chatCompletionRequest);
+        return chatCompletion.getChoices().get(0).getMessage().getContent() + " " + "gpt-4, doc";
     }
 
     private void process(Message message) throws TelegramApiException {
@@ -174,37 +246,19 @@ public class BotService extends TelegramLongPollingBot {
     }
 
     private ChatMessage openApiCall(Long userId, Integer messageId, String query) {
-
-        try {
-            if (query.startsWith("f.") || query.startsWith("F.")) {
-                return openApiInnerCall(userId, messageId, query.substring(2), serviceWithoutTimeout, "gpt-4");
-            }
-
-            try {
-                return openApiInnerCall(userId, messageId, query, serviceWithTimeout, "gpt-4");
-            } catch (Exception e) {
-                return openApiInnerCall(userId, messageId, query, serviceWithTimeout, "gpt-3.5-turbo");
-            }
-        } catch (Exception ex) {
-            log.error(ex.getMessage(), ex);
-            return new CustomChatMessage(ChatMessageRole.ASSISTANT.value(), "error", new Random().nextInt());
-        }
-    }
-
-    private ChatMessage openApiInnerCall(Long userId, Integer messageId, String query, OpenAiService service, String model) {
         List<ChatMessage> messages = history.getOrDefault(userId, new ArrayList<>());
 
         CustomChatMessage userMessage = new CustomChatMessage(ChatMessageRole.USER.value(), query, messageId);
         messages.add(userMessage);
         ChatCompletionRequest chatCompletionRequest = ChatCompletionRequest
                 .builder()
-                .model(model)
+                .model("gpt-4")
                 .messages(messages)
                 .build();
 
-        ChatCompletionResult chatCompletion = service.createChatCompletion(chatCompletionRequest);
+        ChatCompletionResult chatCompletion = serviceWithoutTimeout.createChatCompletion(chatCompletionRequest);
         ChatMessage message = chatCompletion.getChoices().get(0).getMessage();
-        message.setContent(message.getContent() + " " + model);
+        message.setContent(message.getContent() + " " + "gpt-4");
         return message;
     }
 
