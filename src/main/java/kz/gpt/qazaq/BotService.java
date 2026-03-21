@@ -1,60 +1,47 @@
 package kz.gpt.qazaq;
 
-
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
-import com.theokanning.openai.completion.chat.ChatCompletionRequest;
-import com.theokanning.openai.completion.chat.ChatCompletionResult;
-import com.theokanning.openai.completion.chat.ChatMessage;
-import com.theokanning.openai.completion.chat.ChatMessageRole;
-import com.theokanning.openai.service.OpenAiService;
-import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.io.IOUtils;
 import org.telegram.telegrambots.bots.TelegramLongPollingBot;
-import org.telegram.telegrambots.meta.api.methods.GetFile;
+import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
-import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
-import org.telegram.telegrambots.meta.api.objects.*;
+import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
+import org.telegram.telegrambots.meta.api.objects.Chat;
+import org.telegram.telegrambots.meta.api.objects.Message;
+import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
-import java.lang.reflect.Type;
-import java.net.URL;
-import java.nio.charset.Charset;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Slf4j
 public class BotService extends TelegramLongPollingBot {
 
     private final String botUsername;
     private final String botToken;
-    private final OpenAiService serviceWithoutTimeout;
-    private final Gson gson;
-    private static final String PATH = "data/users.json";
+    private final List<Word> words;
+    private final Map<String, GameState> gameByMessage = new ConcurrentHashMap<>();
+    private final Map<Long, Integer> scoreByChat = new ConcurrentHashMap<>();
+    private final Map<Long, Stats> statsByChat = new ConcurrentHashMap<>();
+    private final Map<Long, String> nameByChat = new ConcurrentHashMap<>();
 
-    private Map<Long, List<ChatMessage>> history = new ConcurrentHashMap<>();
-    private Map<Long, String> userDocumentMap = new ConcurrentHashMap<>();
-    private Map<String, Long> authorizedUsers = new HashMap<>();
-    private final Long adminChatId;
-
-    public BotService(String botUsername, String botToken, OpenAiService serviceWithoutTimeout, Gson gson, Long adminChatId, String adminLogin, Map<String, Long> users) {
+    public BotService(String botUsername, String botToken) {
         this.botUsername = botUsername;
         this.botToken = botToken;
-        this.serviceWithoutTimeout = serviceWithoutTimeout;
-        this.gson = gson;
-        this.adminChatId = adminChatId;
-
-        load();
-        authorizedUsers.put(adminLogin, adminChatId);
-        authorizedUsers.putAll(users);
+        this.words = loadWords();
     }
 
     @Override
@@ -68,268 +55,314 @@ public class BotService extends TelegramLongPollingBot {
     }
 
 
-    @SneakyThrows
     @Override
     public void onUpdateReceived(Update update) {
+        if (update == null) {
+            return;
+        }
+
+        if (update.getCallbackQuery() != null) {
+            handleCallback(update);
+            return;
+        }
+
+        if (update.getMessage() == null || update.getMessage().getText() == null) {
+            return;
+        }
+        String text = update.getMessage().getText().trim();
+        long chatId = update.getMessage().getChatId();
+        rememberDisplayName(chatId, resolveDisplayName(update.getMessage().getFrom(), update.getMessage().getChat()));
+
+        if (isReportCommand(text)) {
+            sendText(chatId, buildReport(chatId));
+            return;
+        }
+
+        if (isPlayCommand(text)) {
+            Word word = randomWord();
+            Message sentMessage = sendText(chatId, word.noun, buildGenderKeyboard(null, null));
+            if (sentMessage != null) {
+                gameByMessage.put(messageKey(chatId, sentMessage.getMessageId()), new GameState(word));
+            }
+        }
+    }
+
+    private boolean isPlayCommand(String text) {
+        String lowered = text.toLowerCase(Locale.ROOT);
+        return lowered.equals("/play") || lowered.equals("/start") || lowered.equals("play") || lowered.equals("start");
+    }
+
+    private boolean isReportCommand(String text) {
+        String lowered = text.toLowerCase(Locale.ROOT);
+        return lowered.equals("/report") || lowered.equals("report");
+    }
+
+    private Word randomWord() {
+        return words.get(ThreadLocalRandom.current().nextInt(words.size()));
+    }
+
+    private List<Word> loadWords() {
         try {
-            if (update.hasMessage()) {
-                if (update.getMessage().hasDocument()) {
-                    onDocumentReceived(update.getMessage());
-                } else {
-                    onMessageReceived(update.getMessage());
-                }
-            } else if (update.hasEditedMessage()) {
-                onMessageEdited(update);
-            } else if (update.hasCallbackQuery()) {
-                onCallback(update.getCallbackQuery());
+            java.io.InputStream stream = this.getClass().getClassLoader().getResourceAsStream("words.json");
+            if (stream == null) {
+                throw new IllegalStateException("words.json not found in resources");
             }
-        } catch (Exception ex) {
-            SendMessage sendMessage = new SendMessage();
-            sendMessage.setChatId(update.getMessage().getFrom().getId());
-            sendMessage.setText("ERROR: " + ex.getMessage());
-            execute(sendMessage);
-            log.error(ex.getMessage(), ex);
+            try (InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
+                return new Gson().fromJson(reader, new TypeToken<List<Word>>() {
+                }.getType());
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to load words.json", e);
         }
     }
 
-    private void onDocumentReceived(Message message) {
-        log.info("document query from {} text: {}", message.getFrom().getUserName(), message.getCaption());
-        String caption = message.getCaption();
-        if (caption != null && caption.equals("/add")) {
-            Document doc = message.getDocument();
-            if (doc.getMimeType().equals("text/plain")) {
-                String download = download(doc.getFileId());
-                userDocumentMap.put(message.getFrom().getId(), download);
+    private Message sendText(long chatId, String text, InlineKeyboardMarkup keyboard) {
+        SendMessage message = new SendMessage(String.valueOf(chatId), text);
+        message.setReplyMarkup(keyboard);
+        try {
+            return execute(message);
+        } catch (TelegramApiException e) {
+            log.error("Failed to send message", e);
+            return null;
+        }
+    }
+
+    private void sendText(long chatId, String text) {
+        sendText(chatId, text, null);
+    }
+
+    private InlineKeyboardMarkup buildGenderKeyboard(String selected, Boolean correct) {
+        InlineKeyboardButton der = new InlineKeyboardButton(labelFor("der", selected, correct));
+        der.setCallbackData("gender:der");
+        InlineKeyboardButton die = new InlineKeyboardButton(labelFor("die", selected, correct));
+        die.setCallbackData("gender:die");
+        InlineKeyboardButton das = new InlineKeyboardButton(labelFor("das", selected, correct));
+        das.setCallbackData("gender:das");
+
+        List<InlineKeyboardButton> row = new ArrayList<>();
+        row.add(der);
+        row.add(die);
+        row.add(das);
+        List<List<InlineKeyboardButton>> rows = new ArrayList<>();
+        rows.add(row);
+
+        InlineKeyboardMarkup markup = new InlineKeyboardMarkup();
+        markup.setKeyboard(rows);
+        return markup;
+    }
+
+    private String labelFor(String value, String selected, Boolean correct) {
+        if (selected == null || correct == null) {
+            return value;
+        }
+        if (value.equalsIgnoreCase(selected)) {
+            return (correct ? "✅ " : "❌ ") + value;
+        }
+        return value;
+    }
+
+    private static class GameState {
+        private final Word word;
+
+        private GameState(Word word) {
+            this.word = word;
+        }
+    }
+
+    private void handleCallback(Update update) {
+        String data = update.getCallbackQuery().getData();
+        if (data == null || !data.startsWith("gender:")) {
+            return;
+        }
+        String gender = data.substring("gender:".length()).toLowerCase(Locale.ROOT);
+        long chatId = update.getCallbackQuery().getMessage().getChatId();
+        Integer messageId = update.getCallbackQuery().getMessage().getMessageId();
+        rememberDisplayName(chatId, resolveDisplayName(update.getCallbackQuery().getFrom(), null));
+
+        String messageKey = messageKey(chatId, messageId);
+        GameState state = gameByMessage.get(messageKey);
+        if (state == null) {
+            answerCallback(update.getCallbackQuery().getId(), "Already answered");
+            return;
+        }
+
+        boolean genderOk = gender.equalsIgnoreCase(state.word.gender);
+        String translation = state.word.spanish;
+        String suffix = (translation != null && !translation.trim().isEmpty()) ? " (" + translation + ")" : "";
+        Stats stats = statsByChat.computeIfAbsent(chatId, k -> new Stats());
+        stats.total++;
+        if (genderOk) {
+            stats.correct++;
+        } else {
+            stats.wrong++;
+        }
+
+        String text = state.word.gender + " " + state.word.noun + (genderOk ? " ✅" : " ❌") + suffix;
+
+        try {
+            EditMessageText edit = new EditMessageText();
+            edit.setChatId(String.valueOf(chatId));
+            edit.setMessageId(messageId);
+            edit.setText(text);
+            edit.setReplyMarkup(buildGenderKeyboard(gender, genderOk));
+            execute(edit);
+
+            if (genderOk) {
+                int previous = scoreByChat.getOrDefault(chatId, 0);
+                int updated = previous + 12;
+                scoreByChat.put(chatId, updated);
+                answerCallback(update.getCallbackQuery().getId(), "Score: " + previous + " +12 = " + updated);
             } else {
-                throw new RuntimeException("Incorrect image format. Only PNG is supported.");
+                answerCallback(update.getCallbackQuery().getId(), "");
+            }
+        } catch (TelegramApiException e) {
+            log.error("Failed to handle callback", e);
+        } finally {
+            gameByMessage.remove(messageKey);
+        }
+    }
+
+    private String messageKey(long chatId, int messageId) {
+        return chatId + ":" + messageId;
+    }
+
+    private void answerCallback(String callbackQueryId, String text) {
+        AnswerCallbackQuery answer = new AnswerCallbackQuery();
+        answer.setCallbackQueryId(callbackQueryId);
+        if (text != null && !text.trim().isEmpty()) {
+            answer.setText(text);
+            answer.setShowAlert(false);
+        }
+        try {
+            execute(answer);
+        } catch (TelegramApiException e) {
+            log.error("Failed to answer callback", e);
+        }
+    }
+
+    private String buildReport(long chatId) {
+        Stats stats = statsByChat.get(chatId);
+        int total = stats == null ? 0 : stats.total;
+        int correct = stats == null ? 0 : stats.correct;
+        int wrong = stats == null ? 0 : stats.wrong;
+        int score = scoreByChat.getOrDefault(chatId, 0);
+        Ranking ranking = buildRanking(chatId);
+        return "Report\nTotal: " + total
+                + "\nCorrect: " + correct
+                + "\nWrong: " + wrong
+                + "\nScore: " + score
+                + "\nPlace: " + ranking.place + "/" + ranking.totalUsers
+                + buildTopTen(chatId);
+    }
+
+    private Ranking buildRanking(long chatId) {
+        Set<Long> users = new HashSet<>();
+        users.add(chatId);
+        users.addAll(scoreByChat.keySet());
+        users.addAll(statsByChat.keySet());
+
+        int score = scoreByChat.getOrDefault(chatId, 0);
+        int place = 1;
+        for (Long userChatId : users) {
+            if (scoreByChat.getOrDefault(userChatId, 0) > score) {
+                place++;
             }
         }
+        return new Ranking(place, users.size());
     }
 
+    private String buildTopTen(long chatId) {
+        Set<Long> users = new HashSet<>();
+        users.add(chatId);
+        users.addAll(scoreByChat.keySet());
+        users.addAll(statsByChat.keySet());
 
-    @SneakyThrows
-    public String download(String fileId) {
-        GetFile getFileRequest = new GetFile();
-        getFileRequest.setFileId(fileId);
-        File telegramFile = execute(getFileRequest);
+        List<Long> leaderboard = new ArrayList<>(users);
+        leaderboard.sort(Comparator
+                .comparingInt((Long userChatId) -> scoreByChat.getOrDefault(userChatId, 0))
+                .reversed()
+                .thenComparingLong(Long::longValue));
 
-        String downloadLink = "https://api.telegram.org/file/bot" + getBotToken() + "/" + telegramFile.getFilePath();
-
-        URL url = new URL(downloadLink);
-        String content = IOUtils.toString(url, Charset.defaultCharset());
-        return content;
+        StringBuilder builder = new StringBuilder("\nTop 10:");
+        int limit = Math.min(10, leaderboard.size());
+        for (int i = 0; i < limit; i++) {
+            long userChatId = leaderboard.get(i);
+            builder.append("\n")
+                    .append(i + 1)
+                    .append(". ")
+                    .append(userChatId == chatId ? "You" : nameByChat.getOrDefault(userChatId, String.valueOf(userChatId)))
+                    .append(" - ")
+                    .append(scoreByChat.getOrDefault(userChatId, 0));
+        }
+        return builder.toString();
     }
 
-    private void onCallback(CallbackQuery callbackQuery) throws TelegramApiException {
-        String[] split = callbackQuery.getData().split("=");
-        Long userId = Long.parseLong(split[1]);
-        authorizedUsers.put(split[0], userId);
-        save();
-        SendMessage sendMessage = new SendMessage();
-        sendMessage.setChatId(callbackQuery.getFrom().getId());
-        sendMessage.setText("User successfully registered");
-        execute(sendMessage);
-
-        SendMessage sendMessage2 = new SendMessage();
-        sendMessage2.setChatId(userId);
-        sendMessage2.setText("You successfully registered");
-        execute(sendMessage2);
-    }
-
-    private void validate(Message message) throws TelegramApiException {
-        String userName = message.getFrom().getUserName();
-        if (!authorizedUsers.containsKey(userName)) {
-            SendMessage sendMessage = new SendMessage();
-            sendMessage.setChatId(message.getChatId());
-            sendMessage.setText("User not authorized!");
-            execute(sendMessage);
-            throw new RuntimeException("User not authorized!");
+    private void rememberDisplayName(long chatId, String displayName) {
+        if (blankToNull(displayName) != null) {
+            nameByChat.put(chatId, displayName);
         }
     }
 
-    private void onMessageReceived(Message message) throws TelegramApiException {
-        String text = message.getText();
-        log.info("got message: {}", text);
-
-        if (text.equalsIgnoreCase("/start")) {
-            SendMessage sendMessage = new SendMessage();
-            sendMessage.setChatId(message.getChatId());
-            sendMessage.setText("""
-                    Type "/c" to clean.
-                    Type "/doc query" to search in document.
-                    Upload text file with caption "/add query" to add document.
-                    """);
-            execute(sendMessage);
-            return;
+    private String resolveDisplayName(User user, Chat chat) {
+        String fromUser = formatUserName(user);
+        if (fromUser != null) {
+            return fromUser;
         }
-
-        if (text.equalsIgnoreCase("/r")) {
-
-            InlineKeyboardMarkup markupInline = new InlineKeyboardMarkup();
-            List<InlineKeyboardButton> rowInline = new ArrayList<>();
-
-            InlineKeyboardButton acceptButton = new InlineKeyboardButton();
-            acceptButton.setText("accept");
-            acceptButton.setCallbackData(message.getFrom().getUserName() + "=" + message.getChatId());
-            rowInline.add(acceptButton);
-
-            markupInline.setKeyboard(List.of(rowInline));
-
-            SendMessage sendMessage = new SendMessage();
-            sendMessage.setChatId(adminChatId);
-            sendMessage.setText(String.format("user @%s asks for registration", message.getFrom().getUserName()));
-            sendMessage.setReplyMarkup(markupInline);
-
-            execute(sendMessage);
-            return;
+        if (chat == null) {
+            return null;
         }
-
-        if (text.equalsIgnoreCase("/c")) {
-            history.remove(message.getFrom().getId());
-            userDocumentMap.remove(message.getFrom().getId());
-            SendMessage sendMessage = new SendMessage();
-            sendMessage.setChatId(message.getChatId());
-            sendMessage.setText("----MY MIND IS CLEAN NOW----");
-            execute(sendMessage);
-            return;
+        String title = blankToNull(chat.getTitle());
+        if (title != null) {
+            return title;
         }
-
-        validate(message);
-
-        if (text.startsWith("/doc")) {
-            String response = searchFromDoc(message);
-            SendMessage sendMessage = new SendMessage();
-            sendMessage.setChatId(message.getChatId());
-            sendMessage.setText(response);
-            execute(sendMessage);
-            return;
+        String userName = blankToNull(chat.getUserName());
+        if (userName != null) {
+            return "@" + userName;
         }
-
-        process(message);
-    }
-
-    private String searchFromDoc(Message message) {
-
-        String context = userDocumentMap.get(message.getFrom().getId());
-        if (context == null || context.isBlank()) {
-            throw new RuntimeException("The document is empty upload a document!");
+        String firstName = blankToNull(chat.getFirstName());
+        String lastName = blankToNull(chat.getLastName());
+        if (firstName != null && lastName != null) {
+            return firstName + " " + lastName;
         }
-
-        ChatCompletionRequest chatCompletionRequest = ChatCompletionRequest
-                .builder()
-                .model("gpt-4")
-                .messages(List.of(
-                        new ChatMessage("system", "Answer to question of user using context: " + context),
-                        new ChatMessage("user", message.getText().replace("/doc ", ""))))
-                .build();
-
-        ChatCompletionResult chatCompletion = serviceWithoutTimeout.createChatCompletion(chatCompletionRequest);
-        return chatCompletion.getChoices().get(0).getMessage().getContent() + " " + "gpt-4, doc";
+        return firstName != null ? firstName : lastName;
     }
 
-    private void process(Message message) throws TelegramApiException {
-        Long userId = message.getFrom().getId();
-        Integer messageId = message.getMessageId();
-        Long chatId = message.getChatId();
-
-        long start = System.currentTimeMillis();
-        ChatMessage process = openApiCall(userId, messageId, message.getText());
-        long end = System.currentTimeMillis();
-
-        process.setContent(process.getContent() + " " + (end - start) / 1000 + "s.");
-        SendMessage sendMessage = new SendMessage();
-        sendMessage.setChatId(chatId);
-        sendMessage.setText(process.getContent());
-        Message execute = execute(sendMessage);
-
-        addToHistory(userId, execute.getMessageId(), process);
-    }
-
-    private ChatMessage openApiCall(Long userId, Integer messageId, String query) {
-        List<ChatMessage> messages = history.getOrDefault(userId, new ArrayList<>());
-
-        CustomChatMessage userMessage = new CustomChatMessage(ChatMessageRole.USER.value(), query, messageId);
-        messages.add(userMessage);
-        ChatCompletionRequest chatCompletionRequest = ChatCompletionRequest
-                .builder()
-                .model("gpt-4")
-                .messages(messages)
-                .build();
-
-        ChatCompletionResult chatCompletion = serviceWithoutTimeout.createChatCompletion(chatCompletionRequest);
-        ChatMessage message = chatCompletion.getChoices().get(0).getMessage();
-        message.setContent(message.getContent() + " " + "gpt-4");
-        return message;
-    }
-
-    private void addToHistory(Long userId, Integer messageId, ChatMessage process) {
-        List<ChatMessage> chatMessages = history.getOrDefault(userId, new ArrayList<>());
-        CustomChatMessage message = new CustomChatMessage(process.getRole(), process.getContent(), messageId);
-        chatMessages.add(message);
-        history.put(userId, chatMessages);
-    }
-
-
-    private void onMessageEdited(Update update) throws TelegramApiException {
-
-        Message editedMessage = update.getEditedMessage();
-        Long userId = editedMessage.getFrom().getId();
-        Integer messageId = editedMessage.getMessageId();
-        Long chatId = editedMessage.getChatId();
-
-        List<ChatMessage> toDelete = clearHistory(userId, messageId);
-        deleteMessages(chatId, toDelete);
-        process(editedMessage);
-    }
-
-    private void deleteMessages(Long chatId, List<ChatMessage> toDelete) throws TelegramApiException {
-        for (ChatMessage chatMessage : toDelete) {
-            DeleteMessage deleteMessage = new DeleteMessage();
-            deleteMessage.setMessageId(((CustomChatMessage) chatMessage).getId());
-            deleteMessage.setChatId(chatId);
-            execute(deleteMessage);
+    private String formatUserName(User user) {
+        if (user == null) {
+            return null;
         }
-    }
-
-    private List<ChatMessage> clearHistory(Long userId, Integer messageId) {
-
-        List<ChatMessage> before = new ArrayList<>();
-        List<ChatMessage> toDelete = new ArrayList<>();
-
-        List<ChatMessage> messages = history.getOrDefault(userId, new ArrayList<>());
-
-        boolean found = false;
-        for (ChatMessage message : messages) {
-
-            if (found) {
-                toDelete.add(message);
-            } else {
-                before.add(message);
-            }
-
-            if (message instanceof CustomChatMessage cm && cm.getId().equals(messageId)) {
-                found = true;
-            }
+        String firstName = blankToNull(user.getFirstName());
+        String lastName = blankToNull(user.getLastName());
+        if (firstName != null && lastName != null) {
+            return firstName + " " + lastName;
         }
-
-        history.put(userId, before);
-        return toDelete;
+        if (firstName != null) {
+            return firstName;
+        }
+        if (lastName != null) {
+            return lastName;
+        }
+        String userName = blankToNull(user.getUserName());
+        return userName == null ? null : "@" + userName;
     }
 
-
-    @SneakyThrows
-    private void save() {
-        String json = gson.toJson(authorizedUsers);
-        Files.writeString(Path.of(PATH), json);
+    private String blankToNull(String value) {
+        return value == null || value.trim().isEmpty() ? null : value;
     }
 
-    @SneakyThrows
-    private void load() {
-        if (Files.exists(Path.of(PATH))) {
-            String json = Files.readString(Path.of(PATH));
-            Type mapType = new TypeToken<Map<String, Long>>() {
-            }.getType();
-            authorizedUsers = gson.fromJson(json, mapType);
+    private static class Stats {
+        private int total;
+        private int correct;
+        private int wrong;
+    }
+
+    private static class Ranking {
+        private final int place;
+        private final int totalUsers;
+
+        private Ranking(int place, int totalUsers) {
+            this.place = place;
+            this.totalUsers = totalUsers;
         }
     }
 }

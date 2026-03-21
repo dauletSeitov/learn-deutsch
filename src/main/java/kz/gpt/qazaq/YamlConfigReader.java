@@ -1,5 +1,6 @@
 package kz.gpt.qazaq;
 
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.Constructor;
 
@@ -11,7 +12,8 @@ public class YamlConfigReader {
     private final Map<String, Object> properties;
 
     public YamlConfigReader(String fileName) {
-        Yaml yaml = new Yaml(new Constructor(Map.class));
+        LoaderOptions options = new LoaderOptions();
+        Yaml yaml = new Yaml(new Constructor(Map.class, options));
         try (InputStream in = this.getClass().getClassLoader().getResourceAsStream(fileName)) {
             if (in == null) {
                 throw new IllegalArgumentException("File not found: " + fileName);
