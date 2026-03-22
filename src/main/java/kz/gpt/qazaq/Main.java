@@ -1,55 +1,36 @@
 package kz.gpt.qazaq;
 
-
-import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
 import lombok.extern.slf4j.Slf4j;
 import org.telegram.telegrambots.meta.TelegramBotsApi;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.updatesreceivers.DefaultBotSession;
 
-import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.io.IOException;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.List;
 import java.util.Map;
 
 @Slf4j
 public class Main {
     private static final Path STATE_FILE = Paths.get("data", "bot-state.json");
+    private static final Path WORDS_FILE = Paths.get("data", "words.json");
 
-    public static void main(String[] args) throws TelegramApiException {
+    public static void main(String[] args) throws TelegramApiException, IOException {
         YamlConfigReader configReader = new YamlConfigReader("application.yml");
         String botToken = configReader.getValue("telegram.bot.token");
         String botUsername = configReader.getValue("telegram.bot.username");
         Long alertChatId = Long.parseLong(configReader.getValue("telegram.alert.chat-id"));
-        List<Word> words = loadWords();
+        WordStorage wordStorage = new WordStorage(WORDS_FILE);
         Map<Long, UserState> userStateByChat = loadState();
 
-        BotService botService = new BotService(botUsername, botToken, alertChatId, words, userStateByChat);
+        BotService botService = new BotService(botUsername, botToken, alertChatId, userStateByChat, wordStorage);
         TelegramBotsApi telegramBotsApi = new TelegramBotsApi(DefaultBotSession.class);
         telegramBotsApi.registerBot(botService);
         botService.registerCommands();
         log.info("service started");
-    }
-
-    private static List<Word> loadWords() {
-        try {
-            InputStream stream = Main.class.getClassLoader().getResourceAsStream("words.json");
-            if (stream == null) {
-                throw new IllegalStateException("words.json not found in resources");
-            }
-            try (InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
-                return new Gson().fromJson(reader, new TypeToken<List<Word>>() {
-                }.getType());
-            }
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to load words.json", e);
-        }
     }
 
     private static Map<Long, UserState> loadState() {
@@ -58,7 +39,7 @@ public class Main {
         }
 
         try (Reader reader = Files.newBufferedReader(STATE_FILE, StandardCharsets.UTF_8)) {
-            PersistedState persistedState = new Gson().fromJson(reader, PersistedState.class);
+            PersistedState persistedState = new com.google.gson.Gson().fromJson(reader, PersistedState.class);
             if (persistedState == null || persistedState.getUsers() == null) {
                 return null;
             }

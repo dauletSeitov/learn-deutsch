@@ -5,9 +5,11 @@ import com.google.gson.GsonBuilder;
 import lombok.extern.slf4j.Slf4j;
 import org.telegram.telegrambots.bots.TelegramLongPollingBot;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
+import org.telegram.telegrambots.meta.api.objects.Document;
 import org.telegram.telegrambots.meta.api.objects.Message;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
@@ -19,7 +21,11 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.Writer;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -32,23 +38,26 @@ public class BotService extends TelegramLongPollingBot {
     private static final String REPORT_COMMAND = "/report";
     private static final String START_COMMAND = "/start";
     private static final String CHAT_ID_COMMAND = "/chatid";
+    private static final String UPLOAD_WORDS_COMMAND = "/uploadwords";
     private static final int TELEGRAM_MESSAGE_LIMIT = 4000;
 
     private final String botUsername;
     private final String botToken;
     private final Long alertChatId;
-    private final List<Word> words;
+    private final WordStorage wordStorage;
+    private volatile List<Word> words;
     private final Map<String, GameState> gameByMessage = new ConcurrentHashMap<>();
     private final Map<Long, UserState> userStateByChat = new ConcurrentHashMap<>();
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     private final Path stateFile = Paths.get("data", "bot-state.json");
     private final Object stateLock = new Object();
 
-    public BotService(String botUsername, String botToken, Long alertChatId, List<Word> words, Map<Long, UserState> userStateByChat) {
+    public BotService(String botUsername, String botToken, Long alertChatId, Map<Long, UserState> userStateByChat, WordStorage wordStorage) throws IOException {
         this.botUsername = botUsername;
         this.botToken = botToken;
         this.alertChatId = alertChatId;
-        this.words = words;
+        this.words = wordStorage.loadWords();
+        this.wordStorage = wordStorage;
         if (userStateByChat != null) {
             this.userStateByChat.putAll(userStateByChat);
         }
@@ -71,37 +80,47 @@ public class BotService extends TelegramLongPollingBot {
                 return;
             }
 
-            if (update.getCallbackQuery() != null) {
-                handleCallback(update);
+            if (isCallbackUpdate(update)) {
+                handleCallbackUpdate(update);
                 return;
             }
 
-            if (update.getMessage() == null || update.getMessage().getText() == null) {
+            if (!isMessageUpdate(update)) {
                 return;
             }
 
-            String text = update.getMessage().getText().trim();
-            long chatId = update.getMessage().getChatId();
-            User fromUser = update.getMessage().getFrom();
-            rememberDisplayName(chatId, BotServiceUtils.resolveDisplayName(update.getMessage().getFrom(), update.getMessage().getChat()));
+            Message message = update.getMessage();
+            long chatId = message.getChatId();
+            User fromUser = message.getFrom();
+            rememberDisplayName(chatId, BotServiceUtils.resolveDisplayName(message.getFrom(), message.getChat()));
 
-            if (isChatIdCommand(text)) {
-                sendText(chatId, BotServiceUtils.buildChatDebugMessage(chatId, fromUser), buildCommandKeyboard());
+            if (isUploadWordsMessage(message, fromUser)) {
+                handleUploadWords(message, chatId);
                 return;
             }
 
-            if (isReportCommand(text)) {
-                sendText(chatId, buildReport(chatId), buildCommandKeyboard());
+            if (!hasTextMessage(message)) {
                 return;
             }
 
-            if (isPlayCommand(text) || isStartCommand(text)) {
-                startRound(chatId);
+            if (isChatIdCommand(message)) {
+                handleChatIdCommand(chatId, fromUser);
                 return;
             }
 
-            sendText(chatId, "Use the buttons below or type /play to start.", buildCommandKeyboard());
+            if (isReportCommand(message)) {
+                handleReportCommand(chatId);
+                return;
+            }
+
+            if (isStartRoundCommand(message)) {
+                handleStartRoundCommand(chatId);
+                return;
+            }
+
+            handleUnknownMessage(chatId);
         } catch (Exception e) {
+            log.error("exception occurred. user: {} chatId: {}", BotServiceUtils.resolveUser(update), BotServiceUtils.resolveChatId(update), e);
             try {
                 notifyError("onUpdateReceived failed", e, BotServiceUtils.resolveUser(update), BotServiceUtils.resolveChatId(update));
             } catch (TelegramApiException ex) {
@@ -110,9 +129,29 @@ public class BotService extends TelegramLongPollingBot {
         }
     }
 
+    private boolean isCallbackUpdate(Update update) {
+        return update.getCallbackQuery() != null;
+    }
+
+    private void handleCallbackUpdate(Update update) throws Exception {
+        handleCallback(update);
+    }
+
+    private boolean isMessageUpdate(Update update) {
+        return update.getMessage() != null;
+    }
+
+    private boolean hasTextMessage(Message message) {
+        return message.getText() != null;
+    }
+
     private boolean isPlayCommand(String text) {
         String lowered = text.toLowerCase(Locale.ROOT);
         return lowered.equals(PLAY_COMMAND) || lowered.equals("play");
+    }
+
+    private boolean isPlayCommand(Message message) {
+        return isPlayCommand(message.getText().trim());
     }
 
     private boolean isReportCommand(String text) {
@@ -120,9 +159,21 @@ public class BotService extends TelegramLongPollingBot {
         return lowered.equals(REPORT_COMMAND) || lowered.equals("report");
     }
 
+    private boolean isReportCommand(Message message) {
+        return isReportCommand(message.getText().trim());
+    }
+
     private boolean isStartCommand(String text) {
         String lowered = text.toLowerCase(Locale.ROOT);
         return lowered.equals(START_COMMAND) || lowered.equals("start");
+    }
+
+    private boolean isStartCommand(Message message) {
+        return isStartCommand(message.getText().trim());
+    }
+
+    private boolean isStartRoundCommand(Message message) {
+        return isPlayCommand(message) || isStartCommand(message);
     }
 
     private boolean isChatIdCommand(String text) {
@@ -130,8 +181,86 @@ public class BotService extends TelegramLongPollingBot {
         return lowered.equals(CHAT_ID_COMMAND) || lowered.equals("chatid");
     }
 
+    private boolean isChatIdCommand(Message message) {
+        return isChatIdCommand(message.getText().trim());
+    }
+
+    private boolean isUploadWordsCommand(String text) {
+        if (text == null) {
+            return false;
+        }
+        String lowered = text.toLowerCase(Locale.ROOT);
+        return lowered.equals(UPLOAD_WORDS_COMMAND) || lowered.equals("uploadwords");
+    }
+
+    private String resolveUploadCommandText(Message message) {
+        if (message.getCaption() != null) {
+            return message.getCaption().trim();
+        }
+        if (message.getText() != null) {
+            return message.getText().trim();
+        }
+        return null;
+    }
+
+    private boolean isUploadWordsMessage(Message message, User user) {
+        Document document = message.getDocument();
+        return document != null
+                && isWordsAdmin(user)
+                && isUploadWordsCommand(resolveUploadCommandText(message));
+    }
+
+    private void handleUploadWords(Message message, long chatId) throws Exception {
+        String content = downloadTelegramFileContent(message.getDocument().getFileId());
+        List<Word> refreshedWords = wordStorage.saveUploadedWords(content);
+        this.words = refreshedWords;
+        sendText(chatId, "Words file uploaded. Loaded words: " + words.size(), buildCommandKeyboard());
+    }
+
+    private String downloadTelegramFileContent(String fileId) throws Exception {
+        GetFile getFileRequest = new GetFile();
+        getFileRequest.setFileId(fileId);
+        org.telegram.telegrambots.meta.api.objects.File telegramFile = execute(getFileRequest);
+
+        String downloadLink = "https://api.telegram.org/file/bot" + getBotToken() + "/" + telegramFile.getFilePath();
+        URL url = new URL(downloadLink);
+        StringBuilder content = new StringBuilder();
+        char[] buffer = new char[4096];
+        int read;
+        try (InputStream inputStream = url.openStream();
+             InputStreamReader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
+            while ((read = reader.read(buffer)) != -1) {
+                content.append(buffer, 0, read);
+            }
+        }
+        return content.toString();
+    }
+
+    private boolean isWordsAdmin(User user) {
+        return alertChatId != null
+                && user != null
+                && user.getId() != null
+                && alertChatId.equals(user.getId().longValue());
+    }
+
     private Word randomWord() {
         return words.get(ThreadLocalRandom.current().nextInt(words.size()));
+    }
+
+    private void handleChatIdCommand(long chatId, User fromUser) throws TelegramApiException {
+        sendText(chatId, BotServiceUtils.buildChatDebugMessage(chatId, fromUser), buildCommandKeyboard());
+    }
+
+    private void handleReportCommand(long chatId) throws TelegramApiException {
+        sendText(chatId, buildReport(chatId), buildCommandKeyboard());
+    }
+
+    private void handleStartRoundCommand(long chatId) throws TelegramApiException {
+        startRound(chatId);
+    }
+
+    private void handleUnknownMessage(long chatId) throws TelegramApiException {
+        sendText(chatId, "Use the buttons below or type /play to start.", buildCommandKeyboard());
     }
 
     private Message sendText(long chatId, String text, ReplyKeyboard keyboard) throws TelegramApiException {
