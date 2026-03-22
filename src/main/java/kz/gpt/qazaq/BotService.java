@@ -8,7 +8,6 @@ import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
-import org.telegram.telegrambots.meta.api.objects.Chat;
 import org.telegram.telegrambots.meta.api.objects.Message;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
@@ -20,8 +19,6 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
-import java.io.PrintWriter;
-import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -86,10 +83,10 @@ public class BotService extends TelegramLongPollingBot {
             String text = update.getMessage().getText().trim();
             long chatId = update.getMessage().getChatId();
             User fromUser = update.getMessage().getFrom();
-            rememberDisplayName(chatId, resolveDisplayName(update.getMessage().getFrom(), update.getMessage().getChat()));
+            rememberDisplayName(chatId, BotServiceUtils.resolveDisplayName(update.getMessage().getFrom(), update.getMessage().getChat()));
 
             if (isChatIdCommand(text)) {
-                sendText(chatId, buildChatDebugMessage(chatId, fromUser), buildCommandKeyboard());
+                sendText(chatId, BotServiceUtils.buildChatDebugMessage(chatId, fromUser), buildCommandKeyboard());
                 return;
             }
 
@@ -106,9 +103,9 @@ public class BotService extends TelegramLongPollingBot {
             sendText(chatId, "Use the buttons below or type /play to start.", buildCommandKeyboard());
         } catch (Exception e) {
             try {
-                notifyError("onUpdateReceived failed", e, resolveUser(update), resolveChatId(update));
+                notifyError("onUpdateReceived failed", e, BotServiceUtils.resolveUser(update), BotServiceUtils.resolveChatId(update));
             } catch (TelegramApiException ex) {
-                log.error("on sending exception report to alert chat happened error. user: {} chatId: {}", resolveUser(update), resolveChatId(update), e);
+                log.error("on sending exception report to alert chat happened error. user: {} chatId: {}", BotServiceUtils.resolveUser(update), BotServiceUtils.resolveChatId(update), e);
             }
         }
     }
@@ -131,17 +128,6 @@ public class BotService extends TelegramLongPollingBot {
     private boolean isChatIdCommand(String text) {
         String lowered = text.toLowerCase(Locale.ROOT);
         return lowered.equals(CHAT_ID_COMMAND) || lowered.equals("chatid");
-    }
-
-    private String buildChatDebugMessage(long chatId, User user) {
-        String username = user == null || user.getUserName() == null || user.getUserName().trim().isEmpty()
-                ? "(none)"
-                : "@" + user.getUserName();
-        String userId = user == null || user.getId() == null ? "(none)" : String.valueOf(user.getId());
-
-        return "chatId: " + chatId
-                + "\nuserId: " + userId
-                + "\nusername: " + username;
     }
 
     private Word randomWord() {
@@ -228,7 +214,7 @@ public class BotService extends TelegramLongPollingBot {
         String gender = data.substring("gender:".length()).toLowerCase(Locale.ROOT);
         long chatId = update.getCallbackQuery().getMessage().getChatId();
         Integer messageId = update.getCallbackQuery().getMessage().getMessageId();
-        rememberDisplayName(chatId, resolveDisplayName(update.getCallbackQuery().getFrom(), null));
+        rememberDisplayName(chatId, BotServiceUtils.resolveDisplayName(update.getCallbackQuery().getFrom(), null));
 
         String messageKey = messageKey(chatId, messageId);
         GameState state = gameByMessage.get(messageKey);
@@ -304,11 +290,11 @@ public class BotService extends TelegramLongPollingBot {
             if (user.getId() != null) {
                 header.append("\nuserId: ").append(user.getId());
             }
-            header.append("\nusername: ").append(formatUsername(user));
+            header.append("\nusername: ").append(BotServiceUtils.formatUsername(user));
         }
         messages.add(header.toString());
 
-        String stackTrace = stackTraceOf(throwable);
+        String stackTrace = BotServiceUtils.stackTraceOf(throwable);
         if (stackTrace == null || stackTrace.trim().isEmpty()) {
             return messages;
         }
@@ -318,51 +304,6 @@ public class BotService extends TelegramLongPollingBot {
             messages.add(stackTrace.substring(start, end));
         }
         return messages;
-    }
-
-    private String stackTraceOf(Throwable throwable) {
-        if (throwable == null) {
-            return "";
-        }
-
-        StringWriter stringWriter = new StringWriter();
-        PrintWriter printWriter = new PrintWriter(stringWriter);
-        throwable.printStackTrace(printWriter);
-        printWriter.flush();
-        return stringWriter.toString();
-    }
-
-    private User resolveUser(Update update) {
-        if (update == null) {
-            return null;
-        }
-        if (update.getMessage() != null) {
-            return update.getMessage().getFrom();
-        }
-        if (update.getCallbackQuery() != null) {
-            return update.getCallbackQuery().getFrom();
-        }
-        return null;
-    }
-
-    private Long resolveChatId(Update update) {
-        if (update == null) {
-            return null;
-        }
-        if (update.getMessage() != null) {
-            return update.getMessage().getChatId();
-        }
-        if (update.getCallbackQuery() != null && update.getCallbackQuery().getMessage() != null) {
-            return update.getCallbackQuery().getMessage().getChatId();
-        }
-        return null;
-    }
-
-    private String formatUsername(User user) {
-        if (user == null || user.getUserName() == null || user.getUserName().trim().isEmpty()) {
-            return "(none)";
-        }
-        return "@" + user.getUserName();
     }
 
     private String buildReport(long chatId) {
@@ -409,7 +350,7 @@ public class BotService extends TelegramLongPollingBot {
     }
 
     private void rememberDisplayName(long chatId, String displayName) throws Exception {
-        String normalizedName = blankToNull(displayName);
+        String normalizedName = BotServiceUtils.blankToNull(displayName);
         if (normalizedName == null) {
             return;
         }
@@ -421,64 +362,12 @@ public class BotService extends TelegramLongPollingBot {
         }
     }
 
-    private String resolveDisplayName(User user, Chat chat) {
-        String fromUser = formatUserName(user);
-        if (fromUser != null) {
-            return fromUser;
-        }
-        if (chat == null) {
-            return null;
-        }
-
-        String title = blankToNull(chat.getTitle());
-        if (title != null) {
-            return title;
-        }
-
-        String userName = blankToNull(chat.getUserName());
-        if (userName != null) {
-            return "@" + userName;
-        }
-
-        String firstName = blankToNull(chat.getFirstName());
-        String lastName = blankToNull(chat.getLastName());
-        if (firstName != null && lastName != null) {
-            return firstName + " " + lastName;
-        }
-        return firstName != null ? firstName : lastName;
-    }
-
-    private String formatUserName(User user) {
-        if (user == null) {
-            return null;
-        }
-
-        String firstName = blankToNull(user.getFirstName());
-        String lastName = blankToNull(user.getLastName());
-        if (firstName != null && lastName != null) {
-            return firstName + " " + lastName;
-        }
-        if (firstName != null) {
-            return firstName;
-        }
-        if (lastName != null) {
-            return lastName;
-        }
-
-        String userName = blankToNull(user.getUserName());
-        return userName == null ? null : "@" + userName;
-    }
-
-    private String blankToNull(String value) {
-        return value == null || value.trim().isEmpty() ? null : value;
-    }
-
     private UserState getOrCreateUserState(long chatId) {
         return userStateByChat.computeIfAbsent(chatId, ignored -> new UserState());
     }
 
     private String displayName(long chatId, UserState state) {
-        String name = state == null ? null : blankToNull(state.getName());
+        String name = state == null ? null : BotServiceUtils.blankToNull(state.getName());
         return name != null ? name : "Chat " + chatId;
     }
 
