@@ -17,6 +17,7 @@ public class Main {
         BotService botService = new BotService(botUsername, botToken);
         TelegramBotsApi telegramBotsApi = new TelegramBotsApi(DefaultBotSession.class);
         telegramBotsApi.registerBot(botService);
+        botService.registerCommands();
         log.info("service started");
     }
 }

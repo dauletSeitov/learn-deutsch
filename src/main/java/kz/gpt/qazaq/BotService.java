@@ -6,14 +6,19 @@ import com.google.gson.reflect.TypeToken;
 import lombok.extern.slf4j.Slf4j;
 import org.telegram.telegrambots.bots.TelegramLongPollingBot;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
+import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.Chat;
 import org.telegram.telegrambots.meta.api.objects.Message;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboard;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
 import java.io.InputStreamReader;
@@ -35,6 +40,9 @@ import java.util.concurrent.ThreadLocalRandom;
 
 @Slf4j
 public class BotService extends TelegramLongPollingBot {
+    private static final String PLAY_COMMAND = "/play";
+    private static final String REPORT_COMMAND = "/report";
+    private static final String START_COMMAND = "/start";
 
     private final String botUsername;
     private final String botToken;
@@ -82,27 +90,31 @@ public class BotService extends TelegramLongPollingBot {
         rememberDisplayName(chatId, resolveDisplayName(update.getMessage().getFrom(), update.getMessage().getChat()));
 
         if (isReportCommand(text)) {
-            sendText(chatId, buildReport(chatId));
+            sendText(chatId, buildReport(chatId), buildCommandKeyboard());
             return;
         }
 
-        if (isPlayCommand(text)) {
-            Word word = randomWord();
-            Message sentMessage = sendText(chatId, word.noun, buildGenderKeyboard(null, null));
-            if (sentMessage != null) {
-                gameByMessage.put(messageKey(chatId, sentMessage.getMessageId()), new GameState(word));
-            }
+        if (isPlayCommand(text) || isStartCommand(text)) {
+            startRound(chatId);
+            return;
         }
+
+        sendText(chatId, "Use the buttons below or type /play to start.", buildCommandKeyboard());
     }
 
     private boolean isPlayCommand(String text) {
         String lowered = text.toLowerCase(Locale.ROOT);
-        return lowered.equals("/play") || lowered.equals("/start") || lowered.equals("play") || lowered.equals("start");
+        return lowered.equals(PLAY_COMMAND) || lowered.equals("play");
     }
 
     private boolean isReportCommand(String text) {
         String lowered = text.toLowerCase(Locale.ROOT);
-        return lowered.equals("/report") || lowered.equals("report");
+        return lowered.equals(REPORT_COMMAND) || lowered.equals("report");
+    }
+
+    private boolean isStartCommand(String text) {
+        String lowered = text.toLowerCase(Locale.ROOT);
+        return lowered.equals(START_COMMAND) || lowered.equals("start");
     }
 
     private Word randomWord() {
@@ -124,7 +136,7 @@ public class BotService extends TelegramLongPollingBot {
         }
     }
 
-    private Message sendText(long chatId, String text, InlineKeyboardMarkup keyboard) {
+    private Message sendText(long chatId, String text, ReplyKeyboard keyboard) {
         SendMessage message = new SendMessage(String.valueOf(chatId), text);
         message.setReplyMarkup(keyboard);
         try {
@@ -137,6 +149,42 @@ public class BotService extends TelegramLongPollingBot {
 
     private void sendText(long chatId, String text) {
         sendText(chatId, text, null);
+    }
+
+    private void startRound(long chatId) {
+        Word word = randomWord();
+        Message sentMessage = sendText(chatId, word.noun, buildGenderKeyboard(null, null));
+        if (sentMessage != null) {
+            gameByMessage.put(messageKey(chatId, sentMessage.getMessageId()), new GameState(word));
+        }
+    }
+
+    public void registerCommands() {
+        List<BotCommand> commands = new ArrayList<>();
+        commands.add(new BotCommand(PLAY_COMMAND, "Start a new game"));
+        commands.add(new BotCommand(REPORT_COMMAND, "Show your score"));
+
+        try {
+            execute(new SetMyCommands(commands, null, null));
+        } catch (TelegramApiException e) {
+            log.error("Failed to register bot commands", e);
+        }
+    }
+
+    private ReplyKeyboardMarkup buildCommandKeyboard() {
+        KeyboardRow row = new KeyboardRow();
+        row.add(PLAY_COMMAND);
+        row.add(REPORT_COMMAND);
+
+        ReplyKeyboardMarkup keyboard = new ReplyKeyboardMarkup();
+        List<KeyboardRow> rows = new ArrayList<>();
+        rows.add(row);
+        keyboard.setKeyboard(rows);
+        keyboard.setResizeKeyboard(true);
+        keyboard.setSelective(true);
+        keyboard.setIsPersistent(true);
+        keyboard.setOneTimeKeyboard(false);
+        return keyboard;
     }
 
     private InlineKeyboardMarkup buildGenderKeyboard(String selected, Boolean correct) {
@@ -200,7 +248,7 @@ public class BotService extends TelegramLongPollingBot {
             userState.wrong++;
         }
 
-        String text = state.word.gender + " " + state.word.noun + (genderOk ? " ✅" : " ❌") + suffix;
+        String text = state.word.gender + " " + state.word.noun + suffix;
 
         try {
             EditMessageText edit = new EditMessageText();
@@ -221,6 +269,8 @@ public class BotService extends TelegramLongPollingBot {
         } finally {
             gameByMessage.remove(messageKey);
         }
+
+        startRound(chatId);
     }
 
     private void answerCallback(String callbackQueryId, String text) {
