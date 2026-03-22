@@ -6,7 +6,7 @@ services:
     image: peter-clemenza-image
     restart: always
     volumes:
-      - ./app_data:/app/data
+      - ./data:/app/data
 #    deploy:
 #      resources:
 #        limits:
