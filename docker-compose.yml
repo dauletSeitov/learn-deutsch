@@ -1,9 +1,9 @@
 version: '3.9'
 
 services:
-  gpt-telegram-bot:
+  peter-clemenza:
     build: .
-    image: gpt-qazaq-eken-image
+    image: peter-clemenza-image
     restart: always
     volumes:
       - ./app_data:/app/data
