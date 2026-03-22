@@ -2,18 +2,17 @@ package kz.gpt.qazaq;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.reflect.TypeToken;
 import lombok.extern.slf4j.Slf4j;
 import org.telegram.telegrambots.bots.TelegramLongPollingBot;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
 import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
-import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.Chat;
 import org.telegram.telegrambots.meta.api.objects.Message;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
+import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboard;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboardMarkup;
@@ -21,20 +20,12 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 
-import java.io.InputStreamReader;
-import java.io.Reader;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
+import java.nio.file.*;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -43,9 +34,12 @@ public class BotService extends TelegramLongPollingBot {
     private static final String PLAY_COMMAND = "/play";
     private static final String REPORT_COMMAND = "/report";
     private static final String START_COMMAND = "/start";
+    private static final String CHAT_ID_COMMAND = "/chatid";
+    private static final int TELEGRAM_MESSAGE_LIMIT = 4000;
 
     private final String botUsername;
     private final String botToken;
+    private final Long alertChatId;
     private final List<Word> words;
     private final Map<String, GameState> gameByMessage = new ConcurrentHashMap<>();
     private final Map<Long, UserState> userStateByChat = new ConcurrentHashMap<>();
@@ -53,11 +47,14 @@ public class BotService extends TelegramLongPollingBot {
     private final Path stateFile = Paths.get("data", "bot-state.json");
     private final Object stateLock = new Object();
 
-    public BotService(String botUsername, String botToken) {
+    public BotService(String botUsername, String botToken, Long alertChatId, List<Word> words, Map<Long, UserState> userStateByChat) {
         this.botUsername = botUsername;
         this.botToken = botToken;
-        this.words = loadWords();
-        loadState();
+        this.alertChatId = alertChatId;
+        this.words = words;
+        if (userStateByChat != null) {
+            this.userStateByChat.putAll(userStateByChat);
+        }
     }
 
     @Override
@@ -72,34 +69,48 @@ public class BotService extends TelegramLongPollingBot {
 
     @Override
     public void onUpdateReceived(Update update) {
-        if (update == null) {
-            return;
+        try {
+            if (update == null) {
+                return;
+            }
+
+            if (update.getCallbackQuery() != null) {
+                handleCallback(update);
+                return;
+            }
+
+            if (update.getMessage() == null || update.getMessage().getText() == null) {
+                return;
+            }
+
+            String text = update.getMessage().getText().trim();
+            long chatId = update.getMessage().getChatId();
+            User fromUser = update.getMessage().getFrom();
+            rememberDisplayName(chatId, resolveDisplayName(update.getMessage().getFrom(), update.getMessage().getChat()));
+
+            if (isChatIdCommand(text)) {
+                sendText(chatId, buildChatDebugMessage(chatId, fromUser), buildCommandKeyboard());
+                return;
+            }
+
+            if (isReportCommand(text)) {
+                sendText(chatId, buildReport(chatId), buildCommandKeyboard());
+                return;
+            }
+
+            if (isPlayCommand(text) || isStartCommand(text)) {
+                startRound(chatId);
+                return;
+            }
+
+            sendText(chatId, "Use the buttons below or type /play to start.", buildCommandKeyboard());
+        } catch (Exception e) {
+            try {
+                notifyError("onUpdateReceived failed", e, resolveUser(update), resolveChatId(update));
+            } catch (TelegramApiException ex) {
+                log.error("on sending exception report to alert chat happened error. user: {} chatId: {}", resolveUser(update), resolveChatId(update), e);
+            }
         }
-
-        if (update.getCallbackQuery() != null) {
-            handleCallback(update);
-            return;
-        }
-
-        if (update.getMessage() == null || update.getMessage().getText() == null) {
-            return;
-        }
-
-        String text = update.getMessage().getText().trim();
-        long chatId = update.getMessage().getChatId();
-        rememberDisplayName(chatId, resolveDisplayName(update.getMessage().getFrom(), update.getMessage().getChat()));
-
-        if (isReportCommand(text)) {
-            sendText(chatId, buildReport(chatId), buildCommandKeyboard());
-            return;
-        }
-
-        if (isPlayCommand(text) || isStartCommand(text)) {
-            startRound(chatId);
-            return;
-        }
-
-        sendText(chatId, "Use the buttons below or type /play to start.", buildCommandKeyboard());
     }
 
     private boolean isPlayCommand(String text) {
@@ -117,41 +128,36 @@ public class BotService extends TelegramLongPollingBot {
         return lowered.equals(START_COMMAND) || lowered.equals("start");
     }
 
+    private boolean isChatIdCommand(String text) {
+        String lowered = text.toLowerCase(Locale.ROOT);
+        return lowered.equals(CHAT_ID_COMMAND) || lowered.equals("chatid");
+    }
+
+    private String buildChatDebugMessage(long chatId, User user) {
+        String username = user == null || user.getUserName() == null || user.getUserName().trim().isEmpty()
+                ? "(none)"
+                : "@" + user.getUserName();
+        String userId = user == null || user.getId() == null ? "(none)" : String.valueOf(user.getId());
+
+        return "chatId: " + chatId
+                + "\nuserId: " + userId
+                + "\nusername: " + username;
+    }
+
     private Word randomWord() {
         return words.get(ThreadLocalRandom.current().nextInt(words.size()));
     }
 
-    private List<Word> loadWords() {
-        try {
-            java.io.InputStream stream = this.getClass().getClassLoader().getResourceAsStream("words.json");
-            if (stream == null) {
-                throw new IllegalStateException("words.json not found in resources");
-            }
-            try (InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
-                return new Gson().fromJson(reader, new TypeToken<List<Word>>() {
-                }.getType());
-            }
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to load words.json", e);
-        }
-    }
-
-    private Message sendText(long chatId, String text, ReplyKeyboard keyboard) {
+    private Message sendText(long chatId, String text, ReplyKeyboard keyboard) throws TelegramApiException {
         SendMessage message = new SendMessage(String.valueOf(chatId), text);
         message.setReplyMarkup(keyboard);
-        try {
-            return execute(message);
-        } catch (TelegramApiException e) {
-            log.error("Failed to send message", e);
-            return null;
-        }
+
+        return execute(message);
+
     }
 
-    private void sendText(long chatId, String text) {
-        sendText(chatId, text, null);
-    }
 
-    private void startRound(long chatId) {
+    private void startRound(long chatId) throws TelegramApiException {
         Word word = randomWord();
         Message sentMessage = sendText(chatId, word.noun, buildGenderKeyboard(null, null));
         if (sentMessage != null) {
@@ -159,16 +165,12 @@ public class BotService extends TelegramLongPollingBot {
         }
     }
 
-    public void registerCommands() {
+    public void registerCommands() throws TelegramApiException {
         List<BotCommand> commands = new ArrayList<>();
         commands.add(new BotCommand(PLAY_COMMAND, "Start a new game"));
         commands.add(new BotCommand(REPORT_COMMAND, "Show your score"));
+        execute(new SetMyCommands(commands, null, null));
 
-        try {
-            execute(new SetMyCommands(commands, null, null));
-        } catch (TelegramApiException e) {
-            log.error("Failed to register bot commands", e);
-        }
     }
 
     private ReplyKeyboardMarkup buildCommandKeyboard() {
@@ -217,7 +219,7 @@ public class BotService extends TelegramLongPollingBot {
         return value;
     }
 
-    private void handleCallback(Update update) {
+    private void handleCallback(Update update) throws Exception {
         String data = update.getCallbackQuery().getData();
         if (data == null || !data.startsWith("gender:")) {
             return;
@@ -235,20 +237,21 @@ public class BotService extends TelegramLongPollingBot {
             return;
         }
 
-        boolean genderOk = gender.equalsIgnoreCase(state.word.gender);
-        String translation = state.word.spanish;
+        Word word = state.getWord();
+        boolean genderOk = gender.equalsIgnoreCase(word.gender);
+        String translation = word.spanish;
         String suffix = (translation != null && !translation.trim().isEmpty()) ? " (" + translation + ")" : "";
         UserState userState = getOrCreateUserState(chatId);
-        int previousScore = userState.score;
-        userState.total++;
+        int previousScore = userState.getScore();
+        userState.setTotal(userState.getTotal() + 1);
         if (genderOk) {
-            userState.correct++;
-            userState.score = previousScore + 12;
+            userState.setCorrect(userState.getCorrect() + 1);
+            userState.setScore(previousScore + 12);
         } else {
-            userState.wrong++;
+            userState.setWrong(userState.getWrong() + 1);
         }
 
-        String text = state.word.gender + " " + state.word.noun + suffix;
+        String text = word.gender + " " + word.noun + suffix;
 
         try {
             EditMessageText edit = new EditMessageText();
@@ -260,12 +263,10 @@ public class BotService extends TelegramLongPollingBot {
             saveState();
 
             if (genderOk) {
-                answerCallback(update.getCallbackQuery().getId(), "Score: " + previousScore + " +12 = " + userState.score);
+                answerCallback(update.getCallbackQuery().getId(), "Score: " + previousScore + " +12 = " + userState.getScore());
             } else {
                 answerCallback(update.getCallbackQuery().getId(), "");
             }
-        } catch (TelegramApiException e) {
-            log.error("Failed to handle callback", e);
         } finally {
             gameByMessage.remove(messageKey);
         }
@@ -273,28 +274,105 @@ public class BotService extends TelegramLongPollingBot {
         startRound(chatId);
     }
 
-    private void answerCallback(String callbackQueryId, String text) {
+    private void answerCallback(String callbackQueryId, String text) throws TelegramApiException {
         AnswerCallbackQuery answer = new AnswerCallbackQuery();
         answer.setCallbackQueryId(callbackQueryId);
         if (text != null && !text.trim().isEmpty()) {
             answer.setText(text);
             answer.setShowAlert(false);
         }
-        try {
-            execute(answer);
-        } catch (TelegramApiException e) {
-            log.error("Failed to answer callback", e);
+        execute(answer);
+    }
+
+
+    private void notifyError(String context, Throwable throwable, User user, Long chatId) throws TelegramApiException {
+        if (alertChatId == null) {
+            return;
         }
+        for (String message : buildErrorMessages(context, throwable, user, chatId)) {
+            execute(new SendMessage(String.valueOf(alertChatId), message));
+        }
+    }
+
+    private List<String> buildErrorMessages(String context, Throwable throwable, User user, Long chatId) {
+        List<String> messages = new ArrayList<>();
+        StringBuilder header = new StringBuilder("BotService error\n").append(context);
+        if (chatId != null) {
+            header.append("\nchatId: ").append(chatId);
+        }
+        if (user != null) {
+            if (user.getId() != null) {
+                header.append("\nuserId: ").append(user.getId());
+            }
+            header.append("\nusername: ").append(formatUsername(user));
+        }
+        messages.add(header.toString());
+
+        String stackTrace = stackTraceOf(throwable);
+        if (stackTrace == null || stackTrace.trim().isEmpty()) {
+            return messages;
+        }
+
+        for (int start = 0; start < stackTrace.length(); start += TELEGRAM_MESSAGE_LIMIT) {
+            int end = Math.min(stackTrace.length(), start + TELEGRAM_MESSAGE_LIMIT);
+            messages.add(stackTrace.substring(start, end));
+        }
+        return messages;
+    }
+
+    private String stackTraceOf(Throwable throwable) {
+        if (throwable == null) {
+            return "";
+        }
+
+        StringWriter stringWriter = new StringWriter();
+        PrintWriter printWriter = new PrintWriter(stringWriter);
+        throwable.printStackTrace(printWriter);
+        printWriter.flush();
+        return stringWriter.toString();
+    }
+
+    private User resolveUser(Update update) {
+        if (update == null) {
+            return null;
+        }
+        if (update.getMessage() != null) {
+            return update.getMessage().getFrom();
+        }
+        if (update.getCallbackQuery() != null) {
+            return update.getCallbackQuery().getFrom();
+        }
+        return null;
+    }
+
+    private Long resolveChatId(Update update) {
+        if (update == null) {
+            return null;
+        }
+        if (update.getMessage() != null) {
+            return update.getMessage().getChatId();
+        }
+        if (update.getCallbackQuery() != null && update.getCallbackQuery().getMessage() != null) {
+            return update.getCallbackQuery().getMessage().getChatId();
+        }
+        return null;
+    }
+
+    private String formatUsername(User user) {
+        if (user == null || user.getUserName() == null || user.getUserName().trim().isEmpty()) {
+            return "(none)";
+        }
+        return "@" + user.getUserName();
     }
 
     private String buildReport(long chatId) {
         UserState state = getOrCreateUserState(chatId);
         Ranking ranking = buildRanking(chatId);
-        return "Report\nTotal: " + state.total
-                + "\nCorrect: " + state.correct
-                + "\nWrong: " + state.wrong
-                + "\nScore: " + state.score
-                + "\nPlace: " + ranking.place + "/" + ranking.totalUsers
+        return "Report\nTotal: " + state.getTotal()
+                + "\nCorrect: " + state.getCorrect()
+                + "\nWrong: " + state.getWrong()
+                + "\nScore: " + state.getScore()
+                + "\nPlace: " + ranking.getPlace() + "/" + ranking.getTotalUsers()
                 + buildTopTen();
     }
 
@@ -302,7 +380,7 @@ public class BotService extends TelegramLongPollingBot {
         UserState current = getOrCreateUserState(chatId);
         int place = 1;
         for (UserState userState : userStateByChat.values()) {
-            if (userState.score > current.score) {
+            if (userState.getScore() > current.getScore()) {
                 place++;
             }
         }
@@ -312,7 +390,7 @@ public class BotService extends TelegramLongPollingBot {
     private String buildTopTen() {
         List<Map.Entry<Long, UserState>> leaderboard = new ArrayList<>(userStateByChat.entrySet());
         leaderboard.sort(Comparator
-                .comparingInt((Map.Entry<Long, UserState> entry) -> entry.getValue().score)
+                .comparingInt((Map.Entry<Long, UserState> entry) -> entry.getValue().getScore())
                 .reversed()
                 .thenComparingLong(Map.Entry::getKey));
 
@@ -325,20 +403,20 @@ public class BotService extends TelegramLongPollingBot {
                     .append(". ")
                     .append(displayName(entry.getKey(), entry.getValue()))
                     .append(" - ")
-                    .append(entry.getValue().score);
+                    .append(entry.getValue().getScore());
         }
         return builder.toString();
     }
 
-    private void rememberDisplayName(long chatId, String displayName) {
+    private void rememberDisplayName(long chatId, String displayName) throws Exception {
         String normalizedName = blankToNull(displayName);
         if (normalizedName == null) {
             return;
         }
 
         UserState state = getOrCreateUserState(chatId);
-        if (!normalizedName.equals(state.name)) {
-            state.name = normalizedName;
+        if (!normalizedName.equals(state.getName())) {
+            state.setName(normalizedName);
             saveState();
         }
     }
@@ -400,7 +478,7 @@ public class BotService extends TelegramLongPollingBot {
     }
 
     private String displayName(long chatId, UserState state) {
-        String name = state == null ? null : blankToNull(state.name);
+        String name = state == null ? null : blankToNull(state.getName());
         return name != null ? name : "Chat " + chatId;
     }
 
@@ -408,44 +486,24 @@ public class BotService extends TelegramLongPollingBot {
         return chatId + ":" + messageId;
     }
 
-    private void loadState() {
-        synchronized (stateLock) {
-            if (!Files.exists(stateFile)) {
-                return;
-            }
-
-            try (Reader reader = Files.newBufferedReader(stateFile, StandardCharsets.UTF_8)) {
-                PersistedState persistedState = gson.fromJson(reader, PersistedState.class);
-                if (persistedState != null && persistedState.users != null) {
-                    userStateByChat.clear();
-                    userStateByChat.putAll(persistedState.users);
-                }
-            } catch (Exception e) {
-                log.error("Failed to load bot state from {}", stateFile.toAbsolutePath(), e);
-            }
-        }
-    }
-
-    private void saveState() {
+    private void saveState() throws Exception {
         synchronized (stateLock) {
             PersistedState persistedState = new PersistedState();
-            persistedState.users = new ConcurrentHashMap<>(userStateByChat);
+            persistedState.setUsers(new ConcurrentHashMap<>(userStateByChat));
 
-            try {
-                Path parent = stateFile.getParent();
-                if (parent != null) {
-                    Files.createDirectories(parent);
-                }
 
-                Path tempFile = stateFile.resolveSibling(stateFile.getFileName() + ".tmp");
-                try (Writer writer = Files.newBufferedWriter(tempFile, StandardCharsets.UTF_8)) {
-                    gson.toJson(persistedState, writer);
-                }
-
-                moveStateFile(tempFile, stateFile);
-            } catch (Exception e) {
-                log.error("Failed to save bot state to {}", stateFile.toAbsolutePath(), e);
+            Path parent = stateFile.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
             }
+
+            Path tempFile = stateFile.resolveSibling(stateFile.getFileName() + ".tmp");
+            try (Writer writer = Files.newBufferedWriter(tempFile, StandardCharsets.UTF_8)) {
+                gson.toJson(persistedState, writer);
+            }
+
+            moveStateFile(tempFile, stateFile);
+
         }
     }
 
@@ -457,33 +515,4 @@ public class BotService extends TelegramLongPollingBot {
         }
     }
 
-    private static class GameState {
-        private final Word word;
-
-        private GameState(Word word) {
-            this.word = word;
-        }
-    }
-
-    private static class Ranking {
-        private final int place;
-        private final int totalUsers;
-
-        private Ranking(int place, int totalUsers) {
-            this.place = place;
-            this.totalUsers = totalUsers;
-        }
-    }
-
-    private static class UserState {
-        private String name;
-        private int score;
-        private int total;
-        private int correct;
-        private int wrong;
-    }
-
-    private static class PersistedState {
-        private Map<Long, UserState> users = new ConcurrentHashMap<>();
-    }
 }
